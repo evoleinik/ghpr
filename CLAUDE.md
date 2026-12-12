@@ -11,6 +11,7 @@ check state + a merge verdict in one call, so "green check but a review said no"
   required-review state.
 - Exit 3 = PR not found, 2 = gh not authed, 4 = transient (network/rate-limit/5xx) after
   2 retries with backoff — a poller must back off and retry, never read it as a verdict.
+- A pending `Vercel Deployments – <team>` status is ignored. With previews off it never resolves. A failed one still blocks.
 
 Read-only. To open/merge a PR use `gitx pr`; to know which branch you're on use `gitw`.
 `ghpr` is the gate you read before you trust a merge.

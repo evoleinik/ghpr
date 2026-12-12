@@ -37,6 +37,20 @@ def test_pending_check_blocks():
     assert s["status"] == "blocked" and s["check_counts"]["pending"] == 1
 
 
+def test_stuck_vercel_team_status_does_not_block():
+    pr = _pr(statusCheckRollup=[
+        {"__typename": "StatusContext", "context": "Vercel Deployments \u2013 Eugene O'Team", "state": "PENDING"},
+        {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}])
+    s = ghpr.evaluate(pr)
+    assert s["status"] == "ready" and s["check_counts"]["pending"] == 0
+
+
+def test_failed_vercel_team_status_still_blocks():
+    pr = _pr(statusCheckRollup=[
+        {"__typename": "StatusContext", "context": "Vercel Deployments \u2013 Eugene O'Team", "state": "FAILURE"}])
+    assert ghpr.evaluate(pr)["status"] == "blocked"
+
+
 def test_changes_requested_blocks():
     s = ghpr.evaluate(_pr(reviewDecision="CHANGES_REQUESTED"))
     assert s["status"] == "blocked" and "changes requested" in s["blocking"]
