@@ -22,6 +22,12 @@ def test_clean_open_pr_is_ready():
     assert s["status"] == "ready" and s["ready"] is True and s["blocking"] == []
 
 
+def test_head_sha_is_reported():
+    # watch-pr exits when the head moves, so a push restarts the watch cleanly.
+    assert ghpr.evaluate(_pr(headRefOid="abc123"))["head"] == "abc123"
+    assert "headRefOid" in ghpr.PR_FIELDS
+
+
 def test_failing_check_blocks():
     pr = _pr(mergeStateStatus="BLOCKED", statusCheckRollup=[
         {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"}])

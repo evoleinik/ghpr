@@ -15,3 +15,7 @@ check state + a merge verdict in one call, so "green check but a review said no"
 
 Read-only. To open/merge a PR use `gitx pr`; to know which branch you're on use `gitw`.
 `ghpr` is the gate you read before you trust a merge.
+
+To wait on a PR, run `watch-pr <N>` in the background (Bash `run_in_background`) right after
+the push. Never write your own `gh pr view` loop. Exit 0 merged or checks done, 1 failed check,
+2 timeout, 3 closed, 4 reads failing, 5 head changed (run it again). Tests: `python3 -m pytest -q`.

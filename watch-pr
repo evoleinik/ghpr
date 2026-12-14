@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# watch-pr — poll one PR through `ghpr --json` until something needs the caller.
+#
+#   watch-pr <N> [--repo owner/name] [--interval 60] [--max-minutes 240] [--json]
+#
+# Start it AFTER your push: the first poll fixes the head SHA, and a later change exits 5.
+# One line per poll on stdout. The last line says why it stopped. A failure also prints
+# `fix: ...` on stderr. With --json every line is one JSON object (polls, then the exit).
+#
+# Exit codes:
+#   0  merged, or every check finished and the PR is still open (the line says whether
+#      ghpr's .ready and .blocking allow a merge)
+#   1  a check failed (named)
+#   2  timeout (--max-minutes)
+#   3  closed without merging
+#   4  ghpr/gh failed 3 polls in a row, or jq/ghpr is missing or too old
+#   5  the head SHA changed (a push): start watch-pr again for the new head
+#   64 usage error
+set -uo pipefail
+
+MAX_ERRORS=3        # consecutive failed reads before exit 4
+NO_CHECKS_GRACE=3   # polls with zero checks before "nothing to wait for"
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+need() { [ $# -ge 2 ] || { echo "watch-pr: $1 needs a value" >&2; exit 64; }; }
+
+N="" REPO="" INTERVAL=60 MAX_MIN=240 JSON=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo) need "$@"; REPO=$2; shift 2 ;;
+    --repo=*) REPO=${1#*=}; shift ;;
+    --interval) need "$@"; INTERVAL=$2; shift 2 ;;
+    --interval=*) INTERVAL=${1#*=}; shift ;;
+    --max-minutes) need "$@"; MAX_MIN=$2; shift 2 ;;
+    --max-minutes=*) MAX_MIN=${1#*=}; shift ;;
+    --json) JSON=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) echo "watch-pr: unknown flag $1" >&2; usage >&2; exit 64 ;;
+    *) [ -z "$N" ] || { echo "watch-pr: one PR number only" >&2; exit 64; }; N=$1; shift ;;
+  esac
+done
+num() { [[ $1 =~ ^[0-9]+$ ]]; }
+num "$N" || { echo "watch-pr: need a PR number, e.g. watch-pr 3648" >&2; exit 64; }
+num "$INTERVAL" || { echo "watch-pr: --interval takes whole seconds" >&2; exit 64; }
+num "$MAX_MIN" || { echo "watch-pr: --max-minutes takes whole minutes" >&2; exit 64; }
+
+REPO_ARGS=(); [ -n "$REPO" ] && REPO_ARGS=(--repo "$REPO")
+SHOW_REPO=${REPO:+ --repo $REPO}
+RERUN="watch-pr $N$SHOW_REPO"
+
+LAST='{}' POLLS=0 HEAD0="" OUTCOME="" MSG=""
+
+# finish CODE OUTCOME MESSAGE [FIX]: print the last line (and the fix on stderr), exit.
+finish() {
+  local code=$1 outcome=$2 msg=$3 fix=${4:-}
+  if [ "$JSON" = 1 ]; then
+    jq -cn --argjson last "$LAST" --argjson code "$code" --arg outcome "$outcome" \
+      --arg msg "$msg" --arg fix "$fix" --argjson pr "$N" --arg repo "$REPO" \
+      --argjson polls "$POLLS" '{event:"exit", exit:$code, outcome:$outcome, pr:$pr,
+        repo:($repo|select(.!="") // null), message:$msg, fix:($fix|select(.!="") // null),
+        head:($last.head // null), checks:($last.checks // null),
+        ready:($last.ready // null), blocking:($last.blocking // null), polls:$polls}'
+  else
+    echo "watch-pr #$N: $msg"
+  fi
+  [ -n "$fix" ] && echo "fix: $fix" >&2
+  exit "$code"
+}
+
+command -v jq >/dev/null || { JSON=0; finish 4 error "jq not found" "install jq (apt install jq / brew install jq)"; }
+command -v ghpr >/dev/null || finish 4 error "ghpr not found on PATH" \
+  "git clone https://github.com/evoleinik/ghpr ~/src/ghpr && ln -sf ~/src/ghpr/ghpr ~/bin/ghpr"
+
+ERRF=$(mktemp); trap 'rm -f "$ERRF"' EXIT
+STREAK=0 NOCHECKS=0 DEADLINE=$((MAX_MIN * 60)) pends="" out=""
+j() { jq -r "$1" <<<"$out"; }
+
+pollline() {  # pollline TEXT JSON-FIELDS
+  if [ "$JSON" = 1 ]; then
+    jq -cn --argjson f "$2" --argjson poll "$POLLS" --arg t "$(date -u +%FT%TZ)" \
+      '{event:"poll", t:$t, poll:$poll} + $f'
+  else
+    echo "$(date -u +%H:%M:%SZ) #$N $1"
+  fi
+}
+
+while :; do
+  POLLS=$((POLLS + 1))
+  out=$(ghpr "$N" "${REPO_ARGS[@]}" --json 2>"$ERRF"); rc=$?
+  if [ $rc -ne 0 ] || ! jq -e 'type == "object" and has("status") and has("checks") and has("check_counts")' \
+      >/dev/null 2>&1 <<<"$out"; then
+    err=$(tr '\n' ' ' <"$ERRF" | cut -c1-300)
+    [ -n "$err" ] || err="unreadable ghpr output: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-120)"
+    STREAK=$((STREAK + 1))
+    pollline "read failed $STREAK/$MAX_ERRORS (ghpr exit $rc): $err" \
+      "$(jq -cn --arg e "$err" --argjson rc "$rc" '{error:$e, ghpr_exit:$rc}')"
+    if [ "$STREAK" -ge "$MAX_ERRORS" ]; then
+      case $rc in
+        2) fix="gh auth status; gh auth login" ;;
+        3) fix="check the PR number; without --repo ghpr uses the repo of the current folder" ;;
+        *) fix="gh auth status; gh api rate_limit --jq .rate; then rerun: $RERUN" ;;
+      esac
+      finish 4 error "$MAX_ERRORS reads failed in a row (last ghpr exit $rc): $err" "$fix"
+    fi
+  else
+    STREAK=0 LAST=$out verdict=""
+    status=$(j .status) head=$(j '.head // ""')
+    npass=$(j '.check_counts.pass') npend=$(j '.check_counts.pending') nfail=$(j '.check_counts.fail')
+    fails=$(j '.checks.fail | join(", ")') pends=$(j '.checks.pending | join(", ")')
+    [ -n "$head" ] || finish 4 error "ghpr gives no head SHA, so a push would go unseen" \
+      "update ghpr: git -C ~/src/ghpr pull"
+    [ -n "$HEAD0" ] || HEAD0=$head
+    pollline "$status head=${head:0:7} pass=$npass pending=$npend fail=$nfail${pends:+ waiting: $pends}" \
+      "$(j '{status, head, check_counts, pending: .checks.pending, fail: .checks.fail}')"
+
+    case $status in
+      merged) finish 0 merged "MERGED" ;;
+      closed) finish 3 closed "CLOSED without merging" "gh pr view $N$SHOW_REPO --comments" ;;
+    esac
+    [ "$head" = "$HEAD0" ] || finish 5 head_changed "HEAD CHANGED ${HEAD0:0:7} -> ${head:0:7}" \
+      "a push landed; start a new watch for the new head: $RERUN"
+    [ "$nfail" -eq 0 ] || finish 1 failed "FAILED: $fails" \
+      "gh pr checks $N$SHOW_REPO; then gh run view <run-id>$SHOW_REPO --log-failed"
+    [ $((npass + npend)) -eq 0 ] || NOCHECKS=0
+    if [ "$npend" -eq 0 ]; then
+      ready=$(j .ready) blocking=$(j '.blocking | join("; ")')
+      if [ "$npass" -gt 0 ]; then
+        verdict="CHECKS DONE ($npass passed), still open"
+      else
+        NOCHECKS=$((NOCHECKS + 1))
+        [ "$NOCHECKS" -ge "$NO_CHECKS_GRACE" ] && verdict="NO CHECKS reported after $NOCHECKS polls, still open"
+      fi
+      if [ -n "$verdict" ]; then
+        if [ "$ready" = true ]; then
+          finish 0 checks_done "$verdict; ready=true: merge allowed"
+        else
+          finish 0 checks_done "$verdict; ready=false: blocked by $blocking" \
+            "ghpr $N$SHOW_REPO --json | jq '.blocking, .reviews'"
+        fi
+      fi
+    fi
+  fi
+
+  left=$((DEADLINE - SECONDS))
+  [ "$left" -gt 0 ] || finish 2 timeout "TIMEOUT after $MAX_MIN min; still pending: ${pends:-none named}" \
+    "read the state: ghpr $N$SHOW_REPO; to wait longer: $RERUN --max-minutes $((MAX_MIN * 2))"
+  sleep $((INTERVAL < left ? INTERVAL : left))
+done

@@ -47,9 +47,25 @@ verdict: transient causes are retried twice with backoff, and only then reported
 their own code so a loop can back off instead of mistaking silence for "no change". Auth
 and not-found are never retried; they are facts about the world, not the connection.
 
+## watch-pr: wait on a PR without writing a loop
+
+    ln -sf ~/src/ghpr/watch-pr ~/bin/watch-pr   # needs ghpr + jq
+    watch-pr <N> [--repo owner/name] [--interval 60] [--max-minutes 240] [--json]
+
+Polls `ghpr <N> --json` and prints one line per poll. Start it after your push, in the
+background. It exits when something needs you, and the last line says what:
+0 merged, or all checks done and still open (with ghpr's `ready` and `blocking`);
+1 a check failed (named); 2 timeout; 3 closed; 4 three failed reads in a row;
+5 the head changed (start it again); 64 usage error. Every failure prints `fix: ...` on
+stderr. `--json` prints one JSON object per line, the last one with `exit` and `outcome`.
+
+It reads ghpr's `checks.pending`, never the raw rollup, so a status that never resolves
+(Vercel's team status with previews off) cannot keep it waiting. Zero checks right after
+a push counts as waiting, for three polls.
+
 ## Test
 
-    python3 -m pytest test_ghpr.py -q
+    python3 -m pytest -q   # test_ghpr.py + test_watch_pr.py
 
 <!-- AI agents: telemetry at ~/.ghpr/usage.jsonl (GHPR_HOME overrides).
      Run `ghpr <N> --json` before ANY merge. `.ready==false` → do not merge;

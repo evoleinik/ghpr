@@ -23,6 +23,7 @@ import time
 PR_FIELDS = ",".join([
     "number", "title", "state", "url", "isDraft", "mergeable",
     "mergeStateStatus", "reviewDecision", "reviews", "comments", "statusCheckRollup",
+    "headRefOid",
 ])
 
 FAIL_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"}
@@ -222,6 +223,7 @@ def evaluate(pr):
         "title": pr.get("title"),
         "state": state,
         "url": pr.get("url"),
+        "head": pr.get("headRefOid"),
         "mergeable": pr.get("mergeable"),
         "mergeStateStatus": mss,
         "reviewDecision": rd,
