@@ -8,6 +8,10 @@
 # One line per poll on stdout. The last line says why it stopped. A failure also prints
 # `fix: ...` on stderr. With --json every line is one JSON object (polls, then the exit).
 #
+# Only a failed REQUIRED check ends the watch at once. A failed optional one is named on every
+# poll line and on the last line. When the base branch's list of required checks cannot be
+# read, every failed check ends it.
+#
 # --until waits for a state after the merge: a deploy, a page, a column, a job row. It waits
 # for PR <N> to merge, then runs the command in bash at every poll. Leave <N> out when no PR
 # carries the change. The command answers with its exit code:
@@ -16,11 +20,12 @@
 # machine has `timeout`. Examples:
 #   watch-pr 7 --until 'n=$(psql "$DB" -Atc "select count(*) from ...") && [ "$n" = 1 ]'
 #   watch-pr --until 'curl -s https://example.com/page | grep -q "new text"'
+#   watch-pr 7 --until true     only the merge
 #
 # Exit codes:
 #   0  merged, or every check finished and the PR is still open (the line says whether
 #      ghpr's .ready and .blocking allow a merge). With --until: the state is reached
-#   1  a check failed (named). With --until also: a status (how hosts report a deploy) or a
+#   1  a required check failed (named). With --until also: a status (how hosts report a deploy) or a
 #      push workflow failed on the merge commit, or the PR is still open 10 polls after its
 #      checks finished
 #   2  timeout (--max-minutes)
@@ -93,7 +98,7 @@ command -v ghpr >/dev/null || finish 4 error "ghpr not found on PATH" \
   "git clone https://github.com/evoleinik/ghpr ~/src/ghpr && ln -sf ~/src/ghpr/ghpr ~/bin/ghpr"
 
 ERRF=$(mktemp); trap 'rm -f "$ERRF"' EXIT
-STREAK=0 NOCHECKS=0 OPEN_DONE=0 SHA="" DEADLINE=$((MAX_MIN * 60)) pends="" out=""
+STREAK=0 NOCHECKS=0 OPEN_DONE=0 SHA="" REQUIRED="" DEADLINE=$((MAX_MIN * 60)) pends="" out=""
 j() { jq -r "$1" <<<"$out"; }
 
 pollline() {  # pollline TEXT JSON-FIELDS
@@ -113,9 +118,19 @@ pause() {
   sleep $((INTERVAL < left ? INTERVAL : left))
 }
 
+repo_path() { echo "repos/$(j '.url | capture("github.com/(?<r>[^/]+/[^/]+)/").r')"; }
+
+# required_checks: the names the base branch requires, as a JSON list. Nothing when unreadable.
+required_checks() {
+  local base
+  base=$(gh pr view "$N" ${REPO_ARGS[@]+"${REPO_ARGS[@]}"} --json baseRefName --jq .baseRefName 2>/dev/null) &&
+  gh api "$(repo_path)/branches/$base/protection/required_status_checks" 2>/dev/null |
+    jq -c '.contexts | select(type == "array" and length > 0)' 2>/dev/null
+}
+
 # failed_after_merge: name what failed on the merge commit: its statuses, then its push workflows.
 failed_after_merge() {
-  local at; at=repos/$(j '.url | capture("github.com/(?<r>[^/]+/[^/]+)/").r')
+  local at; at=$(repo_path)
   gh api "$at/commits/$SHA/status" \
     --jq '.statuses[] | select(.state == "failure" or .state == "error") | .context' &&
   gh api "$at/actions/runs?head_sha=$SHA&event=push&per_page=100" \
@@ -181,12 +196,21 @@ while :; do
     STREAK=0 LAST=$out verdict=""
     status=$(j .status) head=$(j '.head // ""')
     npass=$(j '.check_counts.pass') npend=$(j '.check_counts.pending') nfail=$(j '.check_counts.fail')
-    fails=$(j '.checks.fail | join(", ")') pends=$(j '.checks.pending | join(", ")')
+    fails="" optional=""
+    if [ "$nfail" -gt 0 ]; then
+      [ -n "$REQUIRED" ] || REQUIRED=$(required_checks)
+      # shellcheck disable=SC2016  # jq's variables
+      pick='. as $n | $req == null or ($req | index($n) != null)'
+      fails=$(jq -r --argjson req "${REQUIRED:-null}" "[.checks.fail[] | select($pick)] | join(\", \")" <<<"$out")
+      optional=$(jq -r --argjson req "${REQUIRED:-null}" "[.checks.fail[] | select($pick | not)] | join(\", \")" <<<"$out")
+    fi
+    pends=$(j '.checks.pending | join(", ")')
     [ -n "$head" ] || finish 4 error "ghpr gives no head SHA, so a push would go unseen" \
       "update ghpr: git -C ~/src/ghpr pull"
     [ -n "$HEAD0" ] || HEAD0=$head
-    pollline "$status head=${head:0:7} pass=$npass pending=$npend fail=$nfail${pends:+ waiting: $pends}" \
-      "$(j '{status, head, check_counts, pending: .checks.pending, fail: .checks.fail}')"
+    pollline "$status head=${head:0:7} pass=$npass pending=$npend fail=$nfail${optional:+ optional failed: $optional}${pends:+ waiting: $pends}" \
+      "$(jq -c --arg o "$optional" '{status, head, check_counts, pending: .checks.pending, fail: .checks.fail,
+        optional_failed: ($o | select(. != "") // null)}' <<<"$out")"
 
     case $status in
       merged) [ -z "$UNTIL" ] || wait_until; finish 0 merged "MERGED" ;;
@@ -194,7 +218,7 @@ while :; do
     esac
     [ "$head" = "$HEAD0" ] || finish 5 head_changed "HEAD CHANGED ${HEAD0:0:7} -> ${head:0:7}" \
       "a push landed; start a new watch for the new head: $RERUN"
-    [ "$nfail" -eq 0 ] || finish 1 failed "FAILED: $fails" \
+    [ -z "$fails" ] || finish 1 failed "FAILED: $fails" \
       "gh pr checks $N$SHOW_REPO; then gh run view <run-id>$SHOW_REPO --log-failed"
     [ $((npass + npend)) -eq 0 ] || NOCHECKS=0
     [ "$npend" -eq 0 ] || OPEN_DONE=0
@@ -206,6 +230,7 @@ while :; do
         NOCHECKS=$((NOCHECKS + 1))
         [ "$NOCHECKS" -ge "$NO_CHECKS_GRACE" ] && verdict="NO CHECKS reported after $NOCHECKS polls, still open"
       fi
+      verdict="$verdict${verdict:+${optional:+; optional failed: $optional}}"
       if [ -n "$verdict" ] && [ -n "$UNTIL" ]; then
         OPEN_DONE=$((OPEN_DONE + 1))
         [ "$OPEN_DONE" -lt "$MERGE_GRACE" ] || finish 1 not_merged \

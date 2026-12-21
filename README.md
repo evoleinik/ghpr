@@ -55,7 +55,7 @@ and not-found are never retried; they are facts about the world, not the connect
 Polls `ghpr <N> --json` and prints one line per poll. Start it after your push, in the
 background. It exits when something needs you, and the last line says what:
 0 merged, or all checks done and still open (with ghpr's `ready` and `blocking`);
-1 a check failed (named); 2 timeout; 3 closed; 4 three failed reads in a row;
+1 a required check failed (named); 2 timeout; 3 closed; 4 three failed reads in a row;
 5 the head changed (start it again); 64 usage error. Every failure prints `fix: ...` on
 stderr. `--json` prints one JSON object per line, the last one with `exit` and `outcome`.
 
@@ -63,13 +63,18 @@ It reads ghpr's `checks.pending`, never the raw rollup, so a status that never r
 (Vercel's team status with previews off) cannot keep it waiting. Zero checks right after
 a push counts as waiting, for three polls.
 
+A failed optional check does not end the watch, because the PR can still merge. It is named on
+every poll line and on the last one. The list of required checks comes from the base branch's
+protection. When it cannot be read, any failed check ends the watch.
+
 ### --until: wait for what the merge brings
 
     watch-pr 7 --until 'n=$(psql "$DB" -Atc "select count(*) from ...") && [ "$n" = 1 ]'
     watch-pr --until 'curl -s https://example.com/page | grep -q "new text"'
+    watch-pr 7 --until true     # only the merge
 
 Use it when you wait for a state after the merge: a deploy, a page, a column, a job row. It
-watches the PR first, and a failed check still ends it with exit 1. After the merge it runs
+watches the PR first, and a failed required check still ends it with exit 1. After the merge it runs
 your command in bash at every poll until the command exits 0. Leave the number out when no PR
 carries the change.
 

@@ -36,6 +36,8 @@ FAKE_GH = r"""#!/usr/bin/env bash
 echo "$*" >> "$FAKE_GHPR_DIR/gh_args"
 [ -z "$FAKE_GH_ERR" ] || { echo "$FAKE_GH_ERR" >&2; exit 1; }
 case $* in
+  *baseRefName*) echo main ;;
+  *branches/main/protection*) [ -n "$FAKE_GH_REQUIRED" ] || { echo "HTTP 404" >&2; exit 1; }; echo "$FAKE_GH_REQUIRED" ;;
   pr*) echo cccccccccc ;;
   *status*) [ -z "$FAKE_GH_FAILED" ] || echo "$FAKE_GH_FAILED" ;;
   *actions/runs*) [ -z "$FAKE_GH_RUNS" ] || echo "$FAKE_GH_RUNS" ;;
@@ -82,7 +84,7 @@ def run(tmp_path, steps, *args, shell=None, pr="7", **gh):
     (bindir / "gh").chmod(0o755)
     env = dict(os.environ, FAKE_GHPR_DIR=str(d), PATH=f"{bindir}:{os.environ['PATH']}",
                FAKE_GH_ERR=gh.get("gh_err", ""), FAKE_GH_FAILED=gh.get("gh_failed", ""),
-               FAKE_GH_RUNS=gh.get("gh_runs", ""))
+               FAKE_GH_RUNS=gh.get("gh_runs", ""), FAKE_GH_REQUIRED=gh.get("gh_required", ""))
     cmd = [WATCH, *([pr] if pr else []), "--interval", "0", *args]
     if shell:
         cmd = [shell, "-f", "-c", " ".join(cmd)]  # -f: no rc files, they reset PATH
@@ -127,6 +129,40 @@ def test_failed_check_exits_1_and_names_it(tmp_path):
     assert p.returncode == 1
     assert p.last.endswith("FAILED: pytest, typecheck")
     assert "fix: gh pr checks 7" in p.stderr
+
+
+REQUIRED = '{"strict": false, "contexts": ["pytest", "lint"]}'
+
+
+def test_optional_failure_is_named_and_the_watch_goes_on(tmp_path):
+    p = run(tmp_path, [reply(passed=["lint"], failed=["audit"], pending=["pytest"]),
+                       reply(status="merged", passed=["lint", "pytest"], failed=["audit"])], gh_required=REQUIRED)
+    assert p.returncode == 0 and p.polls == 2 and p.last.endswith("MERGED")
+    assert "optional failed: audit waiting: pytest" in p.stdout.splitlines()[0]
+
+
+def test_optional_failure_is_on_the_last_line_when_the_checks_are_done(tmp_path):
+    p = run(tmp_path, [reply(passed=["lint", "pytest"], failed=["audit"])], gh_required=REQUIRED)
+    assert p.returncode == 0
+    assert "CHECKS DONE (2 passed), still open; optional failed: audit; ready=false" in p.last
+
+
+def test_required_failure_beside_an_optional_one_exits_1(tmp_path):
+    p = run(tmp_path, [reply(failed=["audit"], pending=["pytest"]), reply(failed=["audit", "pytest"])],
+            gh_required=REQUIRED)
+    assert p.returncode == 1 and p.polls == 2 and p.last.endswith("FAILED: pytest")
+
+
+@pytest.mark.parametrize("unreadable", ["", "not json", '{"contexts": []}', '{"message": "Branch not protected"}'])
+def test_every_failure_counts_when_the_required_list_is_unreadable(tmp_path, unreadable):
+    p = run(tmp_path, [reply(failed=["audit"], pending=["pytest"])], gh_required=unreadable)
+    assert p.returncode == 1 and p.last.endswith("FAILED: audit")
+
+
+def test_until_true_waits_for_the_merge_past_an_optional_failure(tmp_path):
+    done = reply(passed=["lint", "pytest"], failed=["audit"])
+    p = run(tmp_path, [done, done, reply(status="merged")], "--until", "true", gh_required=REQUIRED)
+    assert p.returncode == 0 and p.polls == 3 and p.last.endswith("REACHED after the merge")
 
 
 def test_merged_exits_0(tmp_path):
@@ -208,7 +244,7 @@ def test_json_mode_prints_one_object_per_line(tmp_path):
     p = run(tmp_path, [reply(pending=["test"]), reply(failed=["pytest"])], "--json")
     lines = [json.loads(x) for x in p.stdout.strip().splitlines()]
     assert [x["event"] for x in lines] == ["poll", "poll", "exit"]
-    assert lines[0]["pending"] == ["test"]
+    assert lines[0]["pending"] == ["test"] and lines[0]["optional_failed"] is None
     end = lines[-1]
     assert end["exit"] == 1 and p.returncode == 1
     assert end["outcome"] == "failed" and end["checks"]["fail"] == ["pytest"]
