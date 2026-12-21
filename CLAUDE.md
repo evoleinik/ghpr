@@ -18,4 +18,8 @@ Read-only. To open/merge a PR use `gitx pr`; to know which branch you're on use 
 
 To wait on a PR, run `watch-pr <N>` in the background (Bash `run_in_background`) right after
 the push. Never write your own `gh pr view` loop. Exit 0 merged or checks done, 1 failed check,
-2 timeout, 3 closed, 4 reads failing, 5 head changed (run it again). Tests: `python3 -m pytest -q`.
+2 timeout, 3 closed, 4 reads failing, 5 head changed (run it again).
+
+To wait for something after the merge (a deploy, a page, a column), add
+`--until '<command>'`. The command exits 0 for reached and 1 for not yet, and must leave its
+stderr visible. Leave `<N>` out when no PR carries the change. Tests: `python3 -m pytest -q`.

@@ -63,6 +63,23 @@ It reads ghpr's `checks.pending`, never the raw rollup, so a status that never r
 (Vercel's team status with previews off) cannot keep it waiting. Zero checks right after
 a push counts as waiting, for three polls.
 
+### --until: wait for what the merge brings
+
+    watch-pr 7 --until 'n=$(psql "$DB" -Atc "select count(*) from ...") && [ "$n" = 1 ]'
+    watch-pr --until 'curl -s https://example.com/page | grep -q "new text"'
+
+Use it when you wait for a state after the merge: a deploy, a page, a column, a job row. It
+watches the PR first, and a failed check still ends it with exit 1. After the merge it runs
+your command in bash at every poll until the command exits 0. Leave the number out when no PR
+carries the change.
+
+Your command answers with its exit code. 0 is reached. 1 with nothing on stderr is not yet.
+Anything else is an error, and three in a row end the watch with exit 4. So a `2>` or `&>` in
+the command is refused, because a hidden error looks like "not yet". Each run gets 120 seconds.
+
+Two more reasons end it with exit 1. A status on the merge commit failed, which is how hosts
+report a failed deploy. Or the PR is still open 10 polls after its checks finished.
+
 ## Test
 
     python3 -m pytest -q   # test_ghpr.py + test_watch_pr.py

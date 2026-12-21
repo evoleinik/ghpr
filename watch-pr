@@ -2,29 +2,40 @@
 # watch-pr — poll one PR through `ghpr --json` until something needs the caller.
 #
 #   watch-pr <N> [--repo owner/name] [--interval 60] [--max-minutes 240] [--json]
+#   watch-pr [<N>] --until '<command>' [same flags]
 #
 # Start it AFTER your push: the first poll fixes the head SHA, and a later change exits 5.
 # One line per poll on stdout. The last line says why it stopped. A failure also prints
 # `fix: ...` on stderr. With --json every line is one JSON object (polls, then the exit).
 #
+# --until waits for a state after the merge: a deploy, a page, a column, a job row. It waits
+# for PR <N> to merge, then runs the command in bash at every poll. Leave <N> out when no PR
+# carries the change. The command answers with its exit code:
+#   0  the state is reached      1 with nothing on stderr  not yet      anything else  an error
+# So its stderr must stay visible (a 2> or &> is refused). It gets 120 seconds. Examples:
+#   watch-pr 7 --until 'n=$(psql "$DB" -Atc "select count(*) from ...") && [ "$n" = 1 ]'
+#   watch-pr --until 'curl -s https://example.com/page | grep -q "new text"'
+#
 # Exit codes:
 #   0  merged, or every check finished and the PR is still open (the line says whether
-#      ghpr's .ready and .blocking allow a merge)
-#   1  a check failed (named)
+#      ghpr's .ready and .blocking allow a merge). With --until: the state is reached
+#   1  a check failed (named). With --until also: a deploy or other status failed on the
+#      merge commit, or the PR is still open 10 polls after its checks finished
 #   2  timeout (--max-minutes)
 #   3  closed without merging
-#   4  ghpr/gh failed 3 polls in a row, or jq/ghpr is missing or too old
+#   4  ghpr/gh or the --until command failed 3 polls in a row, or jq/ghpr is missing or too old
 #   5  the head SHA changed (a push): start watch-pr again for the new head
 #   64 usage error
 set -uo pipefail
 
 MAX_ERRORS=3        # consecutive failed reads before exit 4
 NO_CHECKS_GRACE=3   # polls with zero checks before "nothing to wait for"
+MERGE_GRACE=10      # with --until: polls between "checks done" and "nobody merges this"
 
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 need() { [ $# -ge 2 ] || { echo "watch-pr: $1 needs a value" >&2; exit 64; }; }
 
-N="" REPO="" INTERVAL=60 MAX_MIN=240 JSON=0
+N="" REPO="" INTERVAL=60 MAX_MIN=240 JSON=0 UNTIL=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo) need "$@"; REPO=$2; shift 2 ;;
@@ -33,6 +44,8 @@ while [ $# -gt 0 ]; do
     --interval=*) INTERVAL=${1#*=}; shift ;;
     --max-minutes) need "$@"; MAX_MIN=$2; shift 2 ;;
     --max-minutes=*) MAX_MIN=${1#*=}; shift ;;
+    --until) need "$@"; UNTIL=$2; shift 2 ;;
+    --until=*) UNTIL=${1#*=}; shift ;;
     --json) JSON=1; shift ;;
     -h|--help) usage; exit 0 ;;
     -*) echo "watch-pr: unknown flag $1" >&2; usage >&2; exit 64 ;;
@@ -40,13 +53,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 num() { [[ $1 =~ ^[0-9]+$ ]]; }
-num "$N" || { echo "watch-pr: need a PR number, e.g. watch-pr 3648" >&2; exit 64; }
+[ -z "$N" ] && [ -n "$UNTIL" ] || num "$N" || { echo "watch-pr: need a PR number, e.g. watch-pr 3648" >&2; exit 64; }
 num "$INTERVAL" || { echo "watch-pr: --interval takes whole seconds" >&2; exit 64; }
 num "$MAX_MIN" || { echo "watch-pr: --max-minutes takes whole minutes" >&2; exit 64; }
 
+case $UNTIL in
+  *"2>"*|*"&>"*) echo "watch-pr: --until must not redirect stderr: a hidden error looks like 'not yet'" >&2; exit 64 ;;
+esac
+
 REPO_ARGS=(); [ -n "$REPO" ] && REPO_ARGS=(--repo "$REPO")
 SHOW_REPO=${REPO:+ --repo $REPO}
-RERUN="watch-pr $N$SHOW_REPO"
+RERUN="watch-pr${N:+ $N}$SHOW_REPO${UNTIL:+ --until $(printf %q "$UNTIL")}"
 
 LAST='{}' POLLS=0 HEAD0="" OUTCOME="" MSG=""
 
@@ -55,13 +72,13 @@ finish() {
   local code=$1 outcome=$2 msg=$3 fix=${4:-}
   if [ "$JSON" = 1 ]; then
     jq -cn --argjson last "$LAST" --argjson code "$code" --arg outcome "$outcome" \
-      --arg msg "$msg" --arg fix "$fix" --argjson pr "$N" --arg repo "$REPO" \
+      --arg msg "$msg" --arg fix "$fix" --argjson pr "${N:-null}" --arg repo "$REPO" \
       --argjson polls "$POLLS" '{event:"exit", exit:$code, outcome:$outcome, pr:$pr,
         repo:($repo|select(.!="") // null), message:$msg, fix:($fix|select(.!="") // null),
         head:($last.head // null), checks:($last.checks // null),
         ready:($last.ready // null), blocking:($last.blocking // null), polls:$polls}'
   else
-    echo "watch-pr #$N: $msg"
+    echo "watch-pr${N:+ #$N}: $msg"
   fi
   [ -n "$fix" ] && echo "fix: $fix" >&2
   exit "$code"
@@ -72,7 +89,7 @@ command -v ghpr >/dev/null || finish 4 error "ghpr not found on PATH" \
   "git clone https://github.com/evoleinik/ghpr ~/src/ghpr && ln -sf ~/src/ghpr/ghpr ~/bin/ghpr"
 
 ERRF=$(mktemp); trap 'rm -f "$ERRF"' EXIT
-STREAK=0 NOCHECKS=0 DEADLINE=$((MAX_MIN * 60)) pends="" out=""
+STREAK=0 NOCHECKS=0 OPEN_DONE=0 SHA="" DEADLINE=$((MAX_MIN * 60)) pends="" out=""
 j() { jq -r "$1" <<<"$out"; }
 
 pollline() {  # pollline TEXT JSON-FIELDS
@@ -80,9 +97,55 @@ pollline() {  # pollline TEXT JSON-FIELDS
     jq -cn --argjson f "$2" --argjson poll "$POLLS" --arg t "$(date -u +%FT%TZ)" \
       '{event:"poll", t:$t, poll:$poll} + $f'
   else
-    echo "$(date -u +%H:%M:%SZ) #$N $1"
+    echo "$(date -u +%H:%M:%SZ) ${N:+#$N }$1"
   fi
 }
+
+# pause WAITING_FOR: sleep until the next poll, or stop at the deadline.
+pause() {
+  local left=$((DEADLINE - SECONDS))
+  [ "$left" -gt 0 ] || finish 2 timeout "TIMEOUT after $MAX_MIN min; $1" \
+    "${N:+read the state: ghpr $N$SHOW_REPO; }to wait longer: $RERUN --max-minutes $((MAX_MIN * 2))"
+  sleep $((INTERVAL < left ? INTERVAL : left))
+}
+
+# The merge is done, or there is no PR: run the --until command until it says "reached".
+wait_until() {
+  local rc err said failed
+  STREAK=0
+  while :; do
+    POLLS=$((POLLS + 1)) err=""
+    # `curl -s` alone hides a dead host, so -S goes with it.
+    said=$(timeout 120 bash -c 'curl() { command curl -S "$@"; }; '"$UNTIL" 2>"$ERRF" </dev/null); rc=$?
+    said=$(tail -1 <<<"$said" | cut -c1-200)
+    [ $rc -ne 0 ] || finish 0 reached "REACHED${N:+ after the merge}${said:+: $said}"
+    if [ $rc -ne 1 ] || [ -s "$ERRF" ]; then
+      err="--until command exit $rc: $(tr '\n' ' ' <"$ERRF" | cut -c1-300)"
+    fi
+    if [ -n "$N" ]; then
+      [ -n "$SHA" ] || SHA=$(gh pr view "$N" "${REPO_ARGS[@]}" --json mergeCommit --jq .mergeCommit.oid 2>"$ERRF")
+      if [ -n "$SHA" ] && failed=$(gh api "repos/$(j '.url | capture("github.com/(?<r>[^/]+/[^/]+)/").r')/commits/$SHA/status" \
+          --jq '[.statuses[] | select(.state == "failure" or .state == "error") | .context] | join(", ")' 2>"$ERRF"); then
+        [ -z "$failed" ] || finish 1 failed "FAILED on the merge commit ${SHA:0:7}: $failed" \
+          "read that deploy's log; if the wait does not need it: watch-pr --until $(printf %q "$UNTIL")"
+      else
+        err="${err:+$err; }cannot read the merge commit: $(tr '\n' ' ' <"$ERRF" | cut -c1-300)"
+      fi
+    fi
+    if [ -n "$err" ]; then
+      STREAK=$((STREAK + 1))
+      pollline "read failed $STREAK/$MAX_ERRORS: $err" "$(jq -cn --arg e "$err" '{error:$e}')"
+      [ "$STREAK" -lt "$MAX_ERRORS" ] || finish 4 error "$MAX_ERRORS reads failed in a row: $err" \
+        "run the --until command by hand; it must exit 1 with nothing on stderr for 'not yet'"
+    else
+      STREAK=0
+      pollline "${N:+merged, }not yet${said:+: $said}" "$(jq -cn --arg s "$said" '{until:"not yet", said:$s}')"
+    fi
+    pause "the --until state is not reached${said:+: $said}"
+  done
+}
+
+[ -n "$N" ] || wait_until
 
 while :; do
   POLLS=$((POLLS + 1))
@@ -114,7 +177,7 @@ while :; do
       "$(j '{status, head, check_counts, pending: .checks.pending, fail: .checks.fail}')"
 
     case $status in
-      merged) finish 0 merged "MERGED" ;;
+      merged) [ -z "$UNTIL" ] || wait_until; finish 0 merged "MERGED" ;;
       closed) finish 3 closed "CLOSED without merging" "gh pr view $N$SHOW_REPO --comments" ;;
     esac
     [ "$head" = "$HEAD0" ] || finish 5 head_changed "HEAD CHANGED ${HEAD0:0:7} -> ${head:0:7}" \
@@ -122,6 +185,7 @@ while :; do
     [ "$nfail" -eq 0 ] || finish 1 failed "FAILED: $fails" \
       "gh pr checks $N$SHOW_REPO; then gh run view <run-id>$SHOW_REPO --log-failed"
     [ $((npass + npend)) -eq 0 ] || NOCHECKS=0
+    [ "$npend" -eq 0 ] || OPEN_DONE=0
     if [ "$npend" -eq 0 ]; then
       ready=$(j .ready) blocking=$(j '.blocking | join("; ")')
       if [ "$npass" -gt 0 ]; then
@@ -130,7 +194,12 @@ while :; do
         NOCHECKS=$((NOCHECKS + 1))
         [ "$NOCHECKS" -ge "$NO_CHECKS_GRACE" ] && verdict="NO CHECKS reported after $NOCHECKS polls, still open"
       fi
-      if [ -n "$verdict" ]; then
+      if [ -n "$verdict" ] && [ -n "$UNTIL" ]; then
+        OPEN_DONE=$((OPEN_DONE + 1))
+        [ "$OPEN_DONE" -lt "$MERGE_GRACE" ] || finish 1 not_merged \
+          "NOT MERGED: $verdict after $OPEN_DONE polls${blocking:+; blocked by $blocking}" \
+          "ghpr $N$SHOW_REPO --json | jq '.blocking, .reviews'; merge it, then rerun: $RERUN"
+      elif [ -n "$verdict" ]; then
         if [ "$ready" = true ]; then
           finish 0 checks_done "$verdict; ready=true: merge allowed"
         else
@@ -141,8 +210,5 @@ while :; do
     fi
   fi
 
-  left=$((DEADLINE - SECONDS))
-  [ "$left" -gt 0 ] || finish 2 timeout "TIMEOUT after $MAX_MIN min; still pending: ${pends:-none named}" \
-    "read the state: ghpr $N$SHOW_REPO; to wait longer: $RERUN --max-minutes $((MAX_MIN * 2))"
-  sleep $((INTERVAL < left ? INTERVAL : left))
+  pause "still pending: ${pends:-none named}"
 done
