@@ -84,7 +84,7 @@ the command is refused, because a hidden error looks like "not yet". Each run ge
 where the machine has `timeout`.
 
 Two more reasons end it with exit 1. Something failed on the merge commit: a status, which is how
-hosts such as Vercel report a deploy, or a GitHub Actions workflow started by the push. Or the PR is still open 10 polls after its checks finished.
+hosts such as Vercel report a deploy, or a GitHub Actions workflow started by the push. Or the PR is still open 3 polls after its checks finished.
 
 ## Test
 

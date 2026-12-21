@@ -26,7 +26,7 @@
 #   0  merged, or every check finished and the PR is still open (the line says whether
 #      ghpr's .ready and .blocking allow a merge). With --until: the state is reached
 #   1  a required check failed (named). With --until also: a status (how hosts report a deploy) or a
-#      push workflow failed on the merge commit, or the PR is still open 10 polls after its
+#      push workflow failed on the merge commit, or the PR is still open 3 polls after its
 #      checks finished
 #   2  timeout (--max-minutes)
 #   3  closed without merging
@@ -37,7 +37,7 @@ set -uo pipefail
 
 MAX_ERRORS=3        # consecutive failed reads before exit 4
 NO_CHECKS_GRACE=3   # polls with zero checks before "nothing to wait for"
-MERGE_GRACE=10      # with --until: polls between "checks done" and "nobody merges this"
+MERGE_GRACE=3       # with --until: polls between "checks done" and "nobody merges this"
 
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 need() { [ $# -ge 2 ] || { echo "watch-pr: $1 needs a value" >&2; exit 64; }; }
@@ -208,7 +208,10 @@ while :; do
     [ -n "$head" ] || finish 4 error "ghpr gives no head SHA, so a push would go unseen" \
       "update ghpr: git -C ~/src/ghpr pull"
     [ -n "$HEAD0" ] || HEAD0=$head
-    pollline "$status head=${head:0:7} pass=$npass pending=$npend fail=$nfail${optional:+ optional failed: $optional}${pends:+ waiting: $pends}" \
+    # Nothing is running any more, so say what the merge waits for.
+    waits=${pends:+ waiting: $pends}
+    [ "$npend" -gt 0 ] || [ "$status" != blocked ] || waits=$(j '" checks done, blocked by: " + (.blocking | join("; "))')
+    pollline "$status head=${head:0:7} pass=$npass pending=$npend fail=$nfail${optional:+ optional failed: $optional}$waits" \
       "$(jq -c --arg o "$optional" '{status, head, check_counts, pending: .checks.pending, fail: .checks.fail,
         optional_failed: ($o | select(. != "") // null)}' <<<"$out")"
 

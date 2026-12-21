@@ -336,8 +336,9 @@ def test_until_unreadable_merge_commit_exits_4(tmp_path):
 
 def test_until_stops_when_nobody_merges(tmp_path):
     p = run(tmp_path, [reply(passed=["test"], blocking=["required review"])], "--until", "exit 0")
-    assert p.returncode == 1 and p.polls == 10
-    assert "NOT MERGED: CHECKS DONE (1 passed), still open after 10 polls; blocked by required review" in p.last
+    assert p.returncode == 1 and p.polls == 3
+    assert "NOT MERGED: CHECKS DONE (1 passed), still open after 3 polls; blocked by required review" in p.last
+    assert "checks done, blocked by: required review" in p.stdout.splitlines()[0]
 
 
 def test_until_timeout_exits_2(tmp_path):
