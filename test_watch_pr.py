@@ -32,10 +32,14 @@ cat "$d/$k.json"
 """
 
 FAKE_GH = r"""#!/usr/bin/env bash
-# The two reads --until makes: the merge commit, then the failed statuses on it.
+# The reads --until makes: the merge commit, then its failed statuses and push workflows.
 echo "$*" >> "$FAKE_GHPR_DIR/gh_args"
 [ -z "$FAKE_GH_ERR" ] || { echo "$FAKE_GH_ERR" >&2; exit 1; }
-case $1 in pr) echo cccccccccc ;; api) echo "$FAKE_GH_FAILED" ;; esac
+case $* in
+  pr*) echo cccccccccc ;;
+  *status*) [ -z "$FAKE_GH_FAILED" ] || echo "$FAKE_GH_FAILED" ;;
+  *actions/runs*) [ -z "$FAKE_GH_RUNS" ] || echo "$FAKE_GH_RUNS" ;;
+esac
 """
 
 
@@ -77,7 +81,8 @@ def run(tmp_path, steps, *args, shell=None, pr="7", **gh):
     (bindir / "gh").write_text(FAKE_GH)
     (bindir / "gh").chmod(0o755)
     env = dict(os.environ, FAKE_GHPR_DIR=str(d), PATH=f"{bindir}:{os.environ['PATH']}",
-               FAKE_GH_ERR=gh.get("gh_err", ""), FAKE_GH_FAILED=gh.get("gh_failed", ""))
+               FAKE_GH_ERR=gh.get("gh_err", ""), FAKE_GH_FAILED=gh.get("gh_failed", ""),
+               FAKE_GH_RUNS=gh.get("gh_runs", ""))
     cmd = [WATCH, *([pr] if pr else []), "--interval", "0", *args]
     if shell:
         cmd = [shell, "-f", "-c", " ".join(cmd)]  # -f: no rc files, they reset PATH
@@ -257,6 +262,12 @@ def test_until_reports_a_failed_deploy_of_the_merge(tmp_path):
     assert "repos/acme/widgets/commits/cccccccccc/status" in (tmp_path / "replies/gh_args").read_text()
 
 
+def test_until_reports_a_failed_push_workflow_of_the_merge(tmp_path):
+    p = run(tmp_path, [MERGED], "--until", "exit 1", gh_failed="Deploy - web", gh_runs="release")
+    assert p.returncode == 1 and p.last.endswith("FAILED on the merge commit ccccccc: Deploy - web,release")
+    assert "actions/runs?head_sha=cccccccccc&event=push" in (tmp_path / "replies/gh_args").read_text()
+
+
 def test_until_with_no_failed_deploy_keeps_waiting(tmp_path):
     p = run(tmp_path, [MERGED], "--until", nth(tmp_path, 5))
     assert p.returncode == 0 and p.stdout.count("not yet") == 4
@@ -305,10 +316,15 @@ def test_until_json_without_a_pr(tmp_path):
     assert lines[-1]["outcome"] == "reached" and lines[-1]["pr"] is None
 
 
-@pytest.mark.parametrize("command", ["psql x 2>/dev/null", "psql x &>/dev/null", "psql x 2>&1 | grep 1"])
+@pytest.mark.parametrize("command", ["psql x 2>/dev/null", "psql x &>/dev/null", "psql x 2>&1 | grep 1", "(psql x)2>/dev/null"])
 def test_until_refuses_a_command_that_hides_its_errors(command):
     p = subprocess.run([WATCH, "--until", command], capture_output=True, text=True)
     assert p.returncode == 64 and "must not redirect stderr" in p.stderr
+
+
+def test_until_allows_a_comparison_that_only_looks_like_a_redirect(tmp_path):
+    p = run(tmp_path, [], "--until", "echo 1 9 | awk '$2>5{ok=1} END{exit !ok}'", pr=None)
+    assert p.returncode == 0, p.stderr
 
 
 def test_no_pr_and_no_until_is_a_usage_error():

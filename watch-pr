@@ -12,15 +12,17 @@
 # for PR <N> to merge, then runs the command in bash at every poll. Leave <N> out when no PR
 # carries the change. The command answers with its exit code:
 #   0  the state is reached      1 with nothing on stderr  not yet      anything else  an error
-# So its stderr must stay visible (a 2> or &> is refused). It gets 120 seconds. Examples:
+# So its stderr must stay visible (a 2> or &> is refused). It gets 120 seconds, where the
+# machine has `timeout`. Examples:
 #   watch-pr 7 --until 'n=$(psql "$DB" -Atc "select count(*) from ...") && [ "$n" = 1 ]'
 #   watch-pr --until 'curl -s https://example.com/page | grep -q "new text"'
 #
 # Exit codes:
 #   0  merged, or every check finished and the PR is still open (the line says whether
 #      ghpr's .ready and .blocking allow a merge). With --until: the state is reached
-#   1  a check failed (named). With --until also: a deploy or other status failed on the
-#      merge commit, or the PR is still open 10 polls after its checks finished
+#   1  a check failed (named). With --until also: a status (how hosts report a deploy) or a
+#      push workflow failed on the merge commit, or the PR is still open 10 polls after its
+#      checks finished
 #   2  timeout (--max-minutes)
 #   3  closed without merging
 #   4  ghpr/gh or the --until command failed 3 polls in a row, or jq/ghpr is missing or too old
@@ -57,9 +59,11 @@ num() { [[ $1 =~ ^[0-9]+$ ]]; }
 num "$INTERVAL" || { echo "watch-pr: --interval takes whole seconds" >&2; exit 64; }
 num "$MAX_MIN" || { echo "watch-pr: --max-minutes takes whole minutes" >&2; exit 64; }
 
-case $UNTIL in
-  *"2>"*|*"&>"*) echo "watch-pr: --until must not redirect stderr: a hidden error looks like 'not yet'" >&2; exit 64 ;;
-esac
+HIDES='(^|[^$[:alnum:]_])2>|&>'  # not awk's $2>5
+if [[ $UNTIL =~ $HIDES ]]; then
+  echo "watch-pr: --until must not redirect stderr: a hidden error looks like 'not yet'" >&2; exit 64
+fi
+LIMIT=$(command -v timeout || command -v gtimeout)  # macOS has neither by default
 
 REPO_ARGS=(); [ -n "$REPO" ] && REPO_ARGS=(--repo "$REPO")
 SHOW_REPO=${REPO:+ --repo $REPO}
@@ -109,6 +113,15 @@ pause() {
   sleep $((INTERVAL < left ? INTERVAL : left))
 }
 
+# failed_after_merge: name what failed on the merge commit: its statuses, then its push workflows.
+failed_after_merge() {
+  local at; at=repos/$(j '.url | capture("github.com/(?<r>[^/]+/[^/]+)/").r')
+  gh api "$at/commits/$SHA/status" \
+    --jq '.statuses[] | select(.state == "failure" or .state == "error") | .context' &&
+  gh api "$at/actions/runs?head_sha=$SHA&event=push&per_page=100" \
+    --jq '.workflow_runs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name'
+}
+
 # The merge is done, or there is no PR: run the --until command until it says "reached".
 wait_until() {
   local rc err said failed
@@ -116,18 +129,17 @@ wait_until() {
   while :; do
     POLLS=$((POLLS + 1)) err=""
     # `curl -s` alone hides a dead host, so -S goes with it.
-    said=$(timeout 120 bash -c 'curl() { command curl -S "$@"; }; '"$UNTIL" 2>"$ERRF" </dev/null); rc=$?
+    said=$(${LIMIT:+"$LIMIT" 120} bash -c 'curl() { command curl -S "$@"; }; '"$UNTIL" 2>"$ERRF" </dev/null); rc=$?
     said=$(tail -1 <<<"$said" | cut -c1-200)
     [ $rc -ne 0 ] || finish 0 reached "REACHED${N:+ after the merge}${said:+: $said}"
     if [ $rc -ne 1 ] || [ -s "$ERRF" ]; then
       err="--until command exit $rc: $(tr '\n' ' ' <"$ERRF" | cut -c1-300)"
     fi
     if [ -n "$N" ]; then
-      [ -n "$SHA" ] || SHA=$(gh pr view "$N" "${REPO_ARGS[@]}" --json mergeCommit --jq .mergeCommit.oid 2>"$ERRF")
-      if [ -n "$SHA" ] && failed=$(gh api "repos/$(j '.url | capture("github.com/(?<r>[^/]+/[^/]+)/").r')/commits/$SHA/status" \
-          --jq '[.statuses[] | select(.state == "failure" or .state == "error") | .context] | join(", ")' 2>"$ERRF"); then
-        [ -z "$failed" ] || finish 1 failed "FAILED on the merge commit ${SHA:0:7}: $failed" \
-          "read that deploy's log; if the wait does not need it: watch-pr --until $(printf %q "$UNTIL")"
+      [ -n "$SHA" ] || SHA=$(gh pr view "$N" ${REPO_ARGS[@]+"${REPO_ARGS[@]}"} --json mergeCommit --jq .mergeCommit.oid 2>"$ERRF")
+      if [ -n "$SHA" ] && failed=$(failed_after_merge 2>"$ERRF"); then
+        [ -z "$failed" ] || finish 1 failed "FAILED on the merge commit ${SHA:0:7}: $(paste -sd, - <<<"$failed")" \
+          "read its log; if the wait does not need it: watch-pr --until $(printf %q "$UNTIL")"
       else
         err="${err:+$err; }cannot read the merge commit: $(tr '\n' ' ' <"$ERRF" | cut -c1-300)"
       fi
@@ -149,7 +161,7 @@ wait_until() {
 
 while :; do
   POLLS=$((POLLS + 1))
-  out=$(ghpr "$N" "${REPO_ARGS[@]}" --json 2>"$ERRF"); rc=$?
+  out=$(ghpr "$N" ${REPO_ARGS[@]+"${REPO_ARGS[@]}"} --json 2>"$ERRF"); rc=$?
   if [ $rc -ne 0 ] || ! jq -e 'type == "object" and has("status") and has("checks") and has("check_counts")' \
       >/dev/null 2>&1 <<<"$out"; then
     err=$(tr '\n' ' ' <"$ERRF" | cut -c1-300)

@@ -75,10 +75,11 @@ carries the change.
 
 Your command answers with its exit code. 0 is reached. 1 with nothing on stderr is not yet.
 Anything else is an error, and three in a row end the watch with exit 4. So a `2>` or `&>` in
-the command is refused, because a hidden error looks like "not yet". Each run gets 120 seconds.
+the command is refused, because a hidden error looks like "not yet". Each run gets 120 seconds,
+where the machine has `timeout`.
 
-Two more reasons end it with exit 1. A status on the merge commit failed, which is how hosts
-report a failed deploy. Or the PR is still open 10 polls after its checks finished.
+Two more reasons end it with exit 1. Something failed on the merge commit: a status, which is how
+hosts such as Vercel report a deploy, or a GitHub Actions workflow started by the push. Or the PR is still open 10 polls after its checks finished.
 
 ## Test
 
